@@ -3,36 +3,9 @@
 import { useEffect, useRef, useState, Suspense } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { doc, getDoc } from "firebase/firestore";
-import { db } from "../../lib/firebase";
+import { httpsCallable } from "firebase/functions";
+import { db, functions } from "../../lib/firebase";
 import { useAuth } from "../../lib/useAuth";
-
-// roomUrl is created per-appointment at booking time (see createDailyRoom
-// in functions/index.js and handleBookSlot in patient/dashboard/page.js),
-// via a Cloud Function that holds the Daily.co API key server-side — the
-// key can never live in this app since it's client-side code. Each room
-// auto-expires 1 hour after the appointment's start time.
-//
-// Older appointments booked before this existed won't have a roomUrl on
-// the appointment itself — for those, this page falls back to the
-// doctor's static roomUrl field (the original approach).
-//
-// This page reads ?appointmentId= from the URL rather than a dynamic route
-// segment (e.g. /call/[id]) because the app builds as a static export for
-// Capacitor — a static export can't pre-render pages for IDs that don't
-// exist yet at build time, but a fixed page reading a query param works fine.
-//
-// Next.js requires any component calling useSearchParams() to sit inside a
-// <Suspense> boundary when the page is statically prerendered, or the build
-// fails — hence the split into an inner component wrapped below.
-//
-// Chat: Daily's prebuilt call UI includes an in-call chat panel by default —
-// nothing to build here, just make sure "Chat" is left enabled in the room's
-// settings in the Daily.co dashboard (it is by default).
-//
-// Voice vs video: both use the exact same Daily room and call frame — the
-// only difference is whether the camera starts on or off, controlled by
-// ?mode=voice in the URL. Either party can still toggle their own camera
-// during the call regardless of which button they joined from.
 
 function CallPageInner() {
   const { user, loading } = useAuth();
@@ -44,60 +17,108 @@ function CallPageInner() {
   const containerRef = useRef(null);
   const [appointment, setAppointment] = useState(null);
   const [error, setError] = useState("");
+  const [loadingRoom, setLoadingRoom] = useState(true);
 
   useEffect(() => {
     if (loading) return;
-    if (!user) {
-      router.push("/login");
-    }
+    if (!user) router.push("/login");
   }, [user, loading, router]);
 
   useEffect(() => {
-    if (!user || !appointmentId) return;
-    async function loadAppointment() {
-      const snap = await getDoc(doc(db, "appointments", appointmentId));
-      if (!snap.exists()) {
-        setError("Appointment not found.");
-        return;
-      }
-      const appt = snap.data();
-      let roomUrl = appt.roomUrl;
-      if (!roomUrl) {
-        // Fallback for appointments booked before dynamic room creation.
-        const doctorSnap = await getDoc(doc(db, "doctors", appt.doctorId));
-        roomUrl = doctorSnap.exists() ? doctorSnap.data().roomUrl : null;
-      }
-      if (!roomUrl) {
-        setError("This appointment doesn't have a video room set up.");
-        return;
-      }
-      setAppointment({ ...appt, roomUrl });
+    if (!user || !appointmentId) {
+      if (!appointmentId) setLoadingRoom(false);
+      return;
     }
-    loadAppointment();
+
+    let cancelled = false;
+
+    async function loadAppointmentAndToken() {
+      setLoadingRoom(true);
+      setError("");
+
+      try {
+        // Firestore rules allow this read only to the patient or doctor
+        // assigned to this appointment.
+        const snap = await getDoc(doc(db, "appointments", appointmentId));
+
+        if (!snap.exists()) {
+          throw new Error("Appointment not found.");
+        }
+
+        // The callable independently verifies appointment participation
+        // before issuing a short-lived Daily meeting token.
+        const issueToken = httpsCallable(
+          functions,
+          "createAppointmentMeetingToken"
+        );
+        const result = await issueToken({ appointmentId });
+
+        if (!result.data?.roomUrl || !result.data?.token) {
+          throw new Error("The video room could not be authorized.");
+        }
+
+        if (!cancelled) {
+          setAppointment({
+            roomUrl: result.data.roomUrl,
+            token: result.data.token,
+          });
+        }
+      } catch (err) {
+        console.error("Unable to join appointment:", err);
+        if (!cancelled) {
+          setError(
+            err.message ||
+              "Unable to open the consultation room. Please try again."
+          );
+        }
+      } finally {
+        if (!cancelled) setLoadingRoom(false);
+      }
+    }
+
+    loadAppointmentAndToken();
+
+    return () => {
+      cancelled = true;
+    };
   }, [user, appointmentId]);
 
   useEffect(() => {
     if (!appointment || !containerRef.current) return;
 
     let cancelled = false;
+
     import("@daily-co/daily-js").then(({ default: DailyIframe }) => {
       if (cancelled) return;
+
       const frame = DailyIframe.createFrame(containerRef.current, {
         showLeaveButton: true,
         iframeStyle: { width: "100%", height: "500px", border: "0" },
       });
-      frame.join({ url: appointment.roomUrl, startVideoOff: mode === "voice" });
+
       callFrameRef.current = frame;
+      frame.join({
+        url: appointment.roomUrl,
+        token: appointment.token,
+        startVideoOff: mode === "voice",
+      }).catch((err) => {
+        console.error("Daily call join failed:", err);
+        setError("Unable to join the consultation. Please return and try again.");
+      });
+    }).catch((err) => {
+      console.error("Daily video client failed to load:", err);
+      setError("The video service could not be loaded.");
     });
 
     return () => {
       cancelled = true;
       callFrameRef.current?.destroy();
+      callFrameRef.current = null;
     };
   }, [appointment, mode]);
 
-  if (loading || !user) {
-    return <main style={{ padding: 24 }}>Loading...</main>;
+  if (loading || !user || loadingRoom) {
+    return <main style={{ padding: 24 }}>Preparing your consultation room...</main>;
   }
 
   if (!appointmentId) {
@@ -116,6 +137,9 @@ function CallPageInner() {
   return (
     <main style={{ padding: 24 }}>
       <h1>{mode === "voice" ? "Voice call" : "Video call"}</h1>
+      <p style={{ color: "#666" }}>
+        Access is restricted to the patient and doctor assigned to this appointment.
+      </p>
       <div ref={containerRef} />
     </main>
   );
@@ -128,4 +152,3 @@ export default function CallPage() {
     </Suspense>
   );
 }
-
