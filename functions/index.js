@@ -191,9 +191,13 @@ async function createDoctorAvailability(request) {
   const { date, startTime, endTime } = request.data;
 
   const doctorRef = db.collection("doctors").doc(doctorId);
-  const doctorSnap = await doctorRef.get();
+  const doctorUserRef = db.collection("users").doc(doctorId);
+  const [doctorSnap, doctorUserSnap] = await Promise.all([
+    doctorRef.get(),
+    doctorUserRef.get(),
+  ]);
 
-  if (!doctorSnap.exists) {
+  if (!doctorSnap.exists || !doctorUserSnap.exists) {
     throw new HttpsError(
       "not-found",
       "Doctor profile not found."
@@ -201,15 +205,16 @@ async function createDoctorAvailability(request) {
   }
 
   const doctor = doctorSnap.data();
+  const doctorUser = doctorUserSnap.data();
 
-  if (doctor.role && doctor.role !== "doctor") {
+  if (doctorUser.role !== "doctor") {
     throw new HttpsError(
       "permission-denied",
-      "Only doctors can create availability."
+      "Only doctor accounts can create availability."
     );
   }
 
-  if (doctor.verified !== true) {
+  if (doctor.verified !== true || doctorUser.verified !== true) {
     throw new HttpsError(
       "failed-precondition",
       "Your doctor account must be verified before you can add availability."
@@ -350,7 +355,7 @@ async function createDailyRoomForStartTime(startTime) {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        privacy: "public",
+        privacy: "private",
         properties: {
           exp: expSeconds,
           enable_chat: true,
@@ -387,7 +392,14 @@ async function createDailyRoomForStartTime(startTime) {
     );
   }
 
-  return room.url;
+  if (!room.name || typeof room.name !== "string") {
+    throw new HttpsError(
+      "internal",
+      "Video room was created without a valid room name."
+    );
+  }
+
+  return { url: room.url, name: room.name };
 }
 
 exports.bookAppointment = onCall(
@@ -483,7 +495,7 @@ exports.bookAppointment = onCall(
       );
     }
 
-    const roomUrl =
+    const dailyRoom =
       await createDailyRoomForStartTime(startTime);
 
     const appointmentRef =
@@ -558,55 +570,121 @@ exports.bookAppointment = onCall(
         slotId,
         startTime: freshStartTime,
         status: "booked",
-        roomUrl,
+        roomUrl: dailyRoom.url,
+        roomName: dailyRoom.name,
         createdAt:
           FieldValue.serverTimestamp(),
       });
     });
 
     return {
-      appointmentId:
-        appointmentRef.id,
+      appointmentId: appointmentRef.id,
       doctorName,
       startTimeMillis,
     };
   }
 );
 
-exports.createDailyRoom = onCall(
+// Issue a short-lived Daily meeting token only to the patient or doctor
+// recorded on the appointment. The room URL alone is not sufficient to join.
+exports.createAppointmentMeetingToken = onCall(
   { secrets: [dailyApiKey] },
   async (request) => {
     if (!request.auth) {
+      throw new HttpsError("unauthenticated", "Must be signed in.");
+    }
+
+    const appointmentId = request.data?.appointmentId;
+    validateDocumentId(appointmentId, "appointmentId");
+
+    const appointmentSnap = await db
+      .collection("appointments")
+      .doc(appointmentId)
+      .get();
+
+    if (!appointmentSnap.exists) {
+      throw new HttpsError("not-found", "Appointment not found.");
+    }
+
+    const appointment = appointmentSnap.data();
+    const uid = request.auth.uid;
+    const isPatient = appointment.patientId === uid;
+    const isDoctor = appointment.doctorId === uid;
+
+    if (!isPatient && !isDoctor) {
       throw new HttpsError(
-        "unauthenticated",
-        "Must be signed in."
+        "permission-denied",
+        "You are not a participant in this appointment."
       );
     }
 
-    const {
-      startTimeMillis,
-    } = request.data || {};
-
-    if (
-      !startTimeMillis ||
-      typeof startTimeMillis !== "number"
-    ) {
+    if (!appointment.roomName || !appointment.roomUrl) {
       throw new HttpsError(
-        "invalid-argument",
-        "startTimeMillis (number) is required."
+        "failed-precondition",
+        "This appointment does not have a secured video room. Please contact support."
       );
     }
 
-    const startTime =
-      Timestamp.fromMillis(
-        startTimeMillis
+    const startTime = requireFirestoreTimestamp(
+      appointment.startTime,
+      "appointment.startTime"
+    );
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const startSeconds = Math.floor(startTime.toMillis() / 1000);
+    const roomExpiry = startSeconds + 60 * 60;
+
+    if (nowSeconds < startSeconds - 15 * 60 || nowSeconds >= roomExpiry) {
+      throw new HttpsError(
+        "failed-precondition",
+        "The consultation room is available from 15 minutes before the appointment until one hour after its scheduled start."
       );
+    }
+
+    const displayName = isPatient
+      ? (appointment.patientName || "Patient")
+      : (appointment.doctorName || "Doctor");
+
+    const tokenResponse = await fetch(
+      "https://api.daily.co/v1/meeting-tokens",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${dailyApiKey.value()}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          properties: {
+            room_name: appointment.roomName,
+            user_id: uid,
+            user_name: displayName,
+            exp: roomExpiry,
+            eject_at_token_exp: true,
+            is_owner: false,
+          },
+        }),
+      }
+    );
+
+    if (!tokenResponse.ok) {
+      const errText = await tokenResponse.text();
+      console.error("Daily meeting token creation failed:", errText);
+      throw new HttpsError(
+        "internal",
+        "Could not authorize entry to the video room. Please try again."
+      );
+    }
+
+    const tokenData = await tokenResponse.json();
+    if (!tokenData.token) {
+      throw new HttpsError(
+        "internal",
+        "Daily did not return a valid meeting token."
+      );
+    }
 
     return {
-      roomUrl:
-        await createDailyRoomForStartTime(
-          startTime
-        ),
+      roomUrl: appointment.roomUrl,
+      token: tokenData.token,
     };
   }
 );
