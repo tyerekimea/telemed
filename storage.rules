@@ -1,19 +1,35 @@
 rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
-    // Attachments live at: appointments/{appointmentId}/{fileName}
-    // We can't look up the appointment doc from a Storage rule to check
-    // patientId/doctorId directly, so access here is "any signed-in user
-    // who knows the exact appointment ID" — the appointment ID itself
-    // isn't guessable, and the app only ever hands it to the two people
-    // involved. Tighter checks would need a Cloud Function; fine for MVP.
+    // Appointment files are readable only by the patient and assigned
+    // doctor. Only the patient may upload files through the current UI.
+    // The appointment document is checked server-side by Storage Rules.
     match /appointments/{appointmentId}/{fileName} {
-      allow read: if request.auth != null;
+      function appointment() {
+        return firestore.get(
+          /databases/(default)/documents/appointments/$(appointmentId)
+        );
+      }
+
+      function isAppointmentParticipant() {
+        return request.auth != null
+          && appointment().data != null
+          && (
+            appointment().data.patientId == request.auth.uid
+            || appointment().data.doctorId == request.auth.uid
+          );
+      }
+
+      allow read: if isAppointmentParticipant();
+
       allow write: if request.auth != null
-        && request.resource.size < 10 * 1024 * 1024 // 10MB max per file
+        && appointment().data != null
+        && appointment().data.patientId == request.auth.uid
+        && request.resource != null
+        && request.resource.size < 10 * 1024 * 1024
         && request.resource.contentType.matches(
-             "image/png|image/jpeg|application/pdf|application/msword|application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-           );
+          "image/png|image/jpeg|application/pdf|application/msword|application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
     }
   }
 }
